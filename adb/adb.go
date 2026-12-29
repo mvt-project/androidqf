@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -294,6 +295,43 @@ func (a *ADB) Pull(remotePath, localPath string) (string, error) {
 	return string(out), nil
 }
 
+// serverAddressFromEnv returns the address of the ADB server that the adb
+// executable uses, so that sync pulls connect to the same server. Like adb,
+// it prefers ADB_SERVER_SOCKET over ANDROID_ADB_SERVER_ADDRESS and
+// ANDROID_ADB_SERVER_PORT. Only TCP sockets are supported.
+func serverAddressFromEnv(getenv func(string) string) (string, error) {
+	host, port, err := net.SplitHostPort(defaultADBServerAddress)
+	if err != nil {
+		return "", err
+	}
+	if socket := getenv("ADB_SERVER_SOCKET"); socket != "" {
+		spec, ok := strings.CutPrefix(socket, "tcp:")
+		if !ok {
+			return "", fmt.Errorf("ADB_SERVER_SOCKET %q is not supported, only tcp: sockets are", socket)
+		}
+		if strings.Contains(spec, ":") {
+			host, port, err = net.SplitHostPort(spec)
+			if err != nil {
+				return "", fmt.Errorf("invalid ADB_SERVER_SOCKET %q: %w", socket, err)
+			}
+		} else {
+			port = spec
+		}
+	} else {
+		if value := getenv("ANDROID_ADB_SERVER_ADDRESS"); value != "" {
+			host = value
+		}
+		if value := getenv("ANDROID_ADB_SERVER_PORT"); value != "" {
+			port = value
+		}
+	}
+
+	if number, err := strconv.Atoi(port); err != nil || number < 1 || number > 65535 {
+		return "", fmt.Errorf("invalid ADB server port %q", port)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 // SyncPullToWriter retrieves a device file through ADB's sync service and
 // writes it directly to writer. Unlike shell-based streaming, the sync service
 // can retrieve files such as /sys/fs/selinux/policy that are exposed to
@@ -308,7 +346,10 @@ func (a *ADB) SyncPullToWriter(remotePath string, writer io.Writer) (err error) 
 
 	serverAddress := a.serverAddress
 	if serverAddress == "" {
-		serverAddress = defaultADBServerAddress
+		serverAddress, err = serverAddressFromEnv(os.Getenv)
+		if err != nil {
+			return err
+		}
 	}
 
 	a.ctxMu.RLock()
