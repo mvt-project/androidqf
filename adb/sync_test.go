@@ -100,6 +100,8 @@ func TestServerAddressFromEnv(t *testing.T) {
 		{name: "port", env: map[string]string{"ANDROID_ADB_SERVER_PORT": "5038"}, want: "127.0.0.1:5038"},
 		{name: "address", env: map[string]string{"ANDROID_ADB_SERVER_ADDRESS": "adb-host"}, want: "adb-host:5037"},
 		{name: "IPv6 address", env: map[string]string{"ANDROID_ADB_SERVER_ADDRESS": "::1", "ANDROID_ADB_SERVER_PORT": "5038"}, want: "[::1]:5038"},
+		{name: "bracketed IPv6 address", env: map[string]string{"ANDROID_ADB_SERVER_ADDRESS": "[::1]", "ANDROID_ADB_SERVER_PORT": "5038"}, want: "[::1]:5038"},
+		{name: "IPv6 socket", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:[::1]:5038"}, want: "[::1]:5038"},
 		{name: "socket with host", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:adb-host:5039"}, want: "adb-host:5039"},
 		{name: "socket with port only", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:5039"}, want: "127.0.0.1:5039"},
 		{name: "socket wins", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:5039", "ANDROID_ADB_SERVER_PORT": "5038"}, want: "127.0.0.1:5039"},
@@ -120,6 +122,51 @@ func TestServerAddressFromEnv(t *testing.T) {
 				t.Fatalf("serverAddressFromEnv() = %q, %v; want %q", got, err, test.want)
 			}
 		})
+	}
+}
+
+func TestDialADBServerLocalhost(t *testing.T) {
+	v4, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v4.Close()
+	_, port, err := net.SplitHostPort(v4.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v6, err := net.Listen("tcp6", net.JoinHostPort("::1", port))
+	if err != nil {
+		t.Skipf("cannot listen on both loopback addresses: %v", err)
+	}
+	defer v6.Close()
+
+	address := net.JoinHostPort("localhost", port)
+	conn, err := dialADBServer(t.Context(), address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got, want := conn.RemoteAddr().String(), v4.Addr().String(); got != want {
+		t.Fatalf("with both listeners, connected to %s, want %s", got, want)
+	}
+
+	if err := v4.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fallback, err := dialADBServer(t.Context(), address)
+	if err != nil {
+		if runtime.GOOS == "windows" {
+			return
+		}
+		t.Fatal(err)
+	}
+	defer fallback.Close()
+	if runtime.GOOS == "windows" {
+		t.Fatal("unexpected localhost fallback on Windows")
+	}
+	if got, want := fallback.RemoteAddr().String(), v6.Addr().String(); got != want {
+		t.Fatalf("with only IPv6 listening, connected to %s, want %s", got, want)
 	}
 }
 
