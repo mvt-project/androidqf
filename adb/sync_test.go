@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,6 +86,135 @@ func TestSyncPullToWriter(t *testing.T) {
 	}
 	if got := output.String(); got != "active policy" {
 		t.Fatalf("SyncPullToWriter() output = %q, want %q", got, "active policy")
+	}
+}
+
+func TestServerAddressFromEnv(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    string
+		wantErr bool
+	}{
+		{name: "default", want: "127.0.0.1:5037"},
+		{name: "port", env: map[string]string{"ANDROID_ADB_SERVER_PORT": "5038"}, want: "127.0.0.1:5038"},
+		{name: "address", env: map[string]string{"ANDROID_ADB_SERVER_ADDRESS": "adb-host"}, want: "adb-host:5037"},
+		{name: "IPv6 address", env: map[string]string{"ANDROID_ADB_SERVER_ADDRESS": "::1", "ANDROID_ADB_SERVER_PORT": "5038"}, want: "[::1]:5038"},
+		{name: "bracketed IPv6 address", env: map[string]string{"ANDROID_ADB_SERVER_ADDRESS": "[::1]", "ANDROID_ADB_SERVER_PORT": "5038"}, want: "[::1]:5038"},
+		{name: "IPv6 socket", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:[::1]:5038"}, want: "[::1]:5038"},
+		{name: "socket with host", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:adb-host:5039"}, want: "adb-host:5039"},
+		{name: "socket with port only", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:5039"}, want: "127.0.0.1:5039"},
+		{name: "socket wins", env: map[string]string{"ADB_SERVER_SOCKET": "tcp:5039", "ANDROID_ADB_SERVER_PORT": "5038"}, want: "127.0.0.1:5039"},
+		{name: "invalid port", env: map[string]string{"ANDROID_ADB_SERVER_PORT": "65536"}, wantErr: true},
+		{name: "non-numeric port", env: map[string]string{"ANDROID_ADB_SERVER_PORT": "adb"}, wantErr: true},
+		{name: "unsupported socket", env: map[string]string{"ADB_SERVER_SOCKET": "localfilesystem:/tmp/adb"}, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := serverAddressFromEnv(func(key string) string { return test.env[key] })
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("serverAddressFromEnv() = %q, want error", got)
+				}
+				return
+			}
+			if err != nil || got != test.want {
+				t.Fatalf("serverAddressFromEnv() = %q, %v; want %q", got, err, test.want)
+			}
+		})
+	}
+}
+
+func TestDialADBServerLocalhost(t *testing.T) {
+	v4, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v4.Close()
+	_, port, err := net.SplitHostPort(v4.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v6, err := net.Listen("tcp6", net.JoinHostPort("::1", port))
+	if err != nil {
+		t.Skipf("cannot listen on both loopback addresses: %v", err)
+	}
+	defer v6.Close()
+
+	address := net.JoinHostPort("localhost", port)
+	conn, err := dialADBServer(t.Context(), address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got, want := conn.RemoteAddr().String(), v4.Addr().String(); got != want {
+		t.Fatalf("with both listeners, connected to %s, want %s", got, want)
+	}
+
+	if err := v4.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fallback, err := dialADBServer(t.Context(), address)
+	if err != nil {
+		if runtime.GOOS == "windows" {
+			return
+		}
+		t.Fatal(err)
+	}
+	defer fallback.Close()
+	if runtime.GOOS == "windows" {
+		t.Fatal("unexpected localhost fallback on Windows")
+	}
+	if got, want := fallback.RemoteAddr().String(), v6.Addr().String(); got != want {
+		t.Fatalf("with only IPv6 listening, connected to %s, want %s", got, want)
+	}
+}
+
+func TestSyncPullToWriterUsesADBServerPortFromEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script as the adb executable")
+	}
+	address := startFakeADBServer(t, func(conn net.Conn) error {
+		if err := expectHostRequest(conn, "host:transport:device-1"); err != nil {
+			return err
+		}
+		if err := expectHostRequest(conn, "sync:"); err != nil {
+			return err
+		}
+		if err := expectSyncRequest(conn, "RECV", "/sys/fs/selinux/policy"); err != nil {
+			return err
+		}
+		if err := writeSyncFrame(conn, "DATA", []byte("policy")); err != nil {
+			return err
+		}
+		return writeSyncFrame(conn, "DONE", nil)
+	})
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	script := "#!/bin/sh\nprintf 'List of devices attached\\ndevice-1\\tdevice\\n'\n"
+	if err := os.WriteFile(filepath.Join(dir, "adb"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ADB_SERVER_SOCKET", "")
+	t.Setenv("ANDROID_ADB_SERVER_ADDRESS", "")
+	t.Setenv("ANDROID_ADB_SERVER_PORT", port)
+
+	client, err := New()
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	client.Serial = "device-1"
+	var output bytes.Buffer
+	if err := client.SyncPullToWriter("/sys/fs/selinux/policy", &output); err != nil {
+		t.Fatalf("SyncPullToWriter() error = %v", err)
+	}
+	if got := output.String(); got != "policy" {
+		t.Fatalf("SyncPullToWriter() output = %q, want %q", got, "policy")
 	}
 }
 
@@ -222,6 +354,8 @@ func startFakeADBServer(t *testing.T, serve func(net.Conn) error) string {
 		done <- serve(conn)
 	}()
 	t.Cleanup(func() {
+		// Unblock Accept when the client never connected.
+		_ = listener.Close()
 		if err := <-done; err != nil && !errors.Is(err, net.ErrClosed) {
 			t.Errorf("fake ADB server error: %v", err)
 		}
