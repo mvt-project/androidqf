@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,6 +321,11 @@ func serverAddressFromEnv(getenv func(string) string) (string, error) {
 	} else {
 		if value := getenv("ANDROID_ADB_SERVER_ADDRESS"); value != "" {
 			host = value
+			// adb inserts the address verbatim into tcp:<host>:<port>.
+			// JoinHostPort adds its own brackets around IPv6 literals.
+			if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") && strings.Contains(host, ":") {
+				host = host[1 : len(host)-1]
+			}
 		}
 		if value := getenv("ANDROID_ADB_SERVER_PORT"); value != "" {
 			port = value
@@ -330,6 +336,25 @@ func serverAddressFromEnv(getenv func(string) string) (string, error) {
 		return "", fmt.Errorf("invalid ADB server port %q", port)
 	}
 	return net.JoinHostPort(host, port), nil
+}
+
+func dialADBServer(ctx context.Context, address string) (net.Conn, error) {
+	dialer := net.Dialer{Deadline: time.Now().Add(adbDialTimeout)}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if host != "localhost" {
+		return dialer.DialContext(ctx, "tcp", address)
+	}
+
+	// Match adb's loopback order. Different servers can listen on the
+	// same port, so racing IPv4 and IPv6 could select the wrong device.
+	conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", port))
+	if err == nil || runtime.GOOS == "windows" || ctx.Err() != nil {
+		return conn, err
+	}
+	return dialer.DialContext(ctx, "tcp6", net.JoinHostPort("::1", port))
 }
 
 // SyncPullToWriter retrieves a device file through ADB's sync service and
@@ -358,8 +383,7 @@ func (a *ADB) SyncPullToWriter(remotePath string, writer io.Writer) (err error) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	dialer := net.Dialer{Timeout: adbDialTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", serverAddress)
+	conn, err := dialADBServer(ctx, serverAddress)
 	if err != nil {
 		return fmt.Errorf("failed to connect to ADB server: %w", err)
 	}
