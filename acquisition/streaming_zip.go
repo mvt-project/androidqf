@@ -105,6 +105,7 @@ func NewStreamingZipWriter(uuid, outputDir string) (*StreamingZipWriter, error) 
 			return nil, fmt.Errorf("failed to open age recipient file: %v", err)
 		}
 
+		//lint:ignore SA1019 Existing key.txt files can contain X25519 recipients, which ParsePostQuantumRecipients rejects.
 		recipients, err := age.ParseRecipients(keyFile)
 		closeErr := keyFile.Close()
 		if err != nil {

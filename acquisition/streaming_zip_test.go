@@ -100,9 +100,9 @@ func sha256Hex(content string) string {
 func writeTestAgeKey(t *testing.T, dir string) {
 	t.Helper()
 
-	identity, err := age.GenerateX25519Identity()
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
-		t.Fatalf("GenerateX25519Identity() error = %v", err)
+		t.Fatalf("GenerateHybridIdentity() error = %v", err)
 	}
 
 	keyPath := filepath.Join(dir, "key.txt")
@@ -204,6 +204,7 @@ func TestNewStreamingZipWriterEncryptsForEveryRecipient(t *testing.T) {
 	var recipientFile strings.Builder
 	recipientFile.WriteString("# Acquisition recipients\n\n")
 	for range 2 {
+		//lint:ignore SA1019 Exercise compatibility with existing X25519 recipient files.
 		identity, err := age.GenerateX25519Identity()
 		if err != nil {
 			t.Fatalf("GenerateX25519Identity() error = %v", err)
