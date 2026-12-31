@@ -57,7 +57,7 @@ case "$*" in
 esac
 `
 
-func apexTestDevice(t *testing.T, inventory string, encrypted bool) (*acquisition.Acquisition, *age.X25519Identity) {
+func apexTestDevice(t *testing.T, inventory string, encrypted bool) (*acquisition.Acquisition, *age.HybridIdentity) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("fake ADB shell fixture requires Unix")
@@ -73,10 +73,10 @@ func apexTestDevice(t *testing.T, inventory string, encrypted bool) (*acquisitio
 			t.Fatal(err)
 		}
 	}
-	var identity *age.X25519Identity
+	var identity *age.HybridIdentity
 	if encrypted {
 		var err error
-		identity, err = age.GenerateX25519Identity()
+		identity, err = age.GenerateHybridIdentity()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -100,7 +100,7 @@ func apexTestDevice(t *testing.T, inventory string, encrypted bool) (*acquisitio
 	return acq, identity
 }
 
-func readApexTestArchive(t *testing.T, acq *acquisition.Acquisition, identity *age.X25519Identity) (apexManifest, map[string][]byte) {
+func readApexTestArchive(t *testing.T, acq *acquisition.Acquisition, identity *age.HybridIdentity) (apexManifest, map[string][]byte) {
 	t.Helper()
 	if err := acq.ZipWriter.Close(); err != nil {
 		t.Fatal(err)
